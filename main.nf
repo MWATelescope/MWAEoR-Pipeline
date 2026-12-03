@@ -2352,7 +2352,7 @@ process cthulhuPlot {
 
 // QA tasks that can be run on preprocessed visibility files.
 process prepVisQA {
-    storeDir "${params.outdir}/${obsid}/prep_qa"
+    storeDir "${params.outdir}/${obsid}/prep_qa${params.prepqa_suffix}"
     tag "${base}"
     label "python"
     label "nvme"
@@ -2393,39 +2393,18 @@ process prepVisQA {
     plot_prepvisqa.py "${metrics}" --out "${plot_base}.png" --save
     plot_prepvis_groups.py "${metrics}" --spectra "${spectra}" --out "${plot_base}.png" --save
     """
+    // tiles that add a comb at multiples of 1 / 1.28 MHz to their baselines (bin/tilecomb.py). It
+    // reads the first few time steps with data from the file this task already has, and adds its
+    // result to the metrics json as TILE_COMB. It never fails the task.
+    comb = params.nocombqa ? "" : """
+    tilecomb.py ${uvfits} --merge-into "${metrics}" --z-threshold ${params.comb_z_threshold} --min-frac ${params.comb_min_frac} || echo "tilecomb failed, continuing"
+    """
     """
     #!/bin/bash -eux
     run_prepvisqa.py ${uvfits} "${metafits}" --out "${metrics}" --save_spectra --save_flags${args}
+    ${comb}
     ${plot}
     """
-}
-
-// find tiles that add a comb at multiples of 1 / 1.28 MHz to their cross-correlations (see
-// templates/tilecomb.py). Reads only the first few time steps with data, so the 40 GB prep file is
-// symlinked rather than copied. Never fails an observation: an error is recorded in the json.
-process tileComb {
-    storeDir "${params.outdir}/${obsid}/prep_qa"
-    tag "${base}"
-    label "python"
-    memory { 8.GB * task.attempt }
-    time { params.scratchFactor * 20.minute * task.attempt }
-    errorStrategy { task.exitStatus in 137..140 ? 'retry' : 'ignore' }
-    maxRetries 2
-    stageInMode "symlink"
-
-    input:
-    tuple val(obsid), val(meta), path(metafits), path(uvfits)
-    output:
-    tuple val(obsid), val(meta), path(json), path(tsv)
-
-    when: !(params.nocombqa || params.noprepqa || params.noqa)
-
-    script:
-    base = uvfits.baseName
-    json = ''+"${base}_tilecomb.json"
-    tsv = ''+"${base}_tilecomb_tiles.tsv"
-    args = ''+"${uvfits} --out ${json} --tsv ${tsv} --z-threshold ${params.comb_z_threshold} --min-frac ${params.comb_min_frac}"
-    template "tilecomb.py"
 }
 
 // QA tasks that can be run on calibrated visibility files.
@@ -4495,6 +4474,121 @@ workflow prep {
                 }
 }
 
+// per observation results of prepVisQA (and the tile comb check inside it) as .tsv in the results
+// directory. Used by the flag workflow and by extPrepVisQA.
+workflow prepVisQAResults {
+    take:
+        // tuple(obsid, meta, metrics json, flags tsv, plots) as emitted by prepVisQA
+        prepQA
+
+    main:
+        // collect prepVisQA results as .tsv
+        prepQA
+            // form row of tsv from json fields we care about
+            .map { obsid, meta, json, _flags, _plots ->
+                def stats = parseJson(json);
+                // todo: filter bad_ants by filter_max_cal_amp_rms
+
+                def bad_ants = stats.BAD_ANTS?:[]
+                def comb = stats.TILE_COMB
+                def comb_ants = comb?.comb_ants ?: []
+                def comb_z = ((comb?.max_tile_z ?: [:]).values().findAll { it != null })
+                [
+                    obsid,
+                    isNaN(meta.ew_pointing)?'':meta.ew_pointing,
+                    meta.subobs?:'',
+                    stats.STATUS?:'',
+                    stats.NANTS?:'',
+                    stats.NTIMES?:'',
+                    stats.NCHAN?:'',
+                    stats.NPOLS?:'',
+                    bad_ants.size(),
+                    displayInts(bad_ants, ' '),
+                    comb_ants.size(),
+                    displayInts(comb_ants, ' '),
+                    comb_z.size() > 0 ? String.format('%.2f', comb_z.max()) : '',
+                    comb?.status ?: '',
+                ].join("\t")
+            }
+            .collectFile(
+                name: "prepvis_metrics.tsv", newLine: true, sort: true,
+                seed: [
+                    "OBS",
+                    "EWP",
+                    "SUBOBS",
+                    "STATUS",
+                    "NANTS",
+                    "NTIMES",
+                    "NCHAN",
+                    "NPOLS",
+                    "N_BAD_ANTS",
+                    "BAD_ANTS",
+                    "N_COMB_ANTS",
+                    "COMB_ANTS",
+                    "COMB_MAX_Z",
+                    "COMB_STATUS",
+                ].join("\t"),
+                storeDir: "${results_dir()}"
+            )
+            // display output path and number of lines
+            | view { [it, it.readLines().size()] }
+
+        [
+            ["XX_RMS", { it -> (it.XX?:[:]).RMS?:[] }],
+            ["YY_RMS", { it -> (it.YY?:[:]).RMS?:[] }],
+            ["XX_MODZ0", { it -> ((it.XX?:[:]).MODZ_SCORE?:[:])["0"]?:[] }],
+            ["XX_MODZ1", { it -> ((it.XX?:[:]).MODZ_SCORE?:[:])["1"]?:[] }],
+            ["YY_MODZ0", { it -> ((it.YY?:[:]).MODZ_SCORE?:[:])["0"]?:[] }],
+            ["YY_MODZ1", { it -> ((it.YY?:[:]).MODZ_SCORE?:[:])["1"]?:[] }],
+        ].each { metric, getMetric ->
+            prepQA
+                // form row of tsv from json fields we care about
+                .map { obsid, meta, json, _flags, _plots ->
+                    def stats = parseJson(json);
+                    ([ obsid, meta.subobs?:'' ] + getMetric(stats)).join("\t")
+                }
+                .collectFile(
+                    name: "prepvis_${metric}.tsv", newLine: true, sort: true,
+                    seed: [
+                        "OBS",
+                        "SUBOBS",
+                        metric,
+                    ].join("\t"),
+                    storeDir: "${results_dir()}"
+                )
+                // display output path and number of lines
+                | view { [it, it.readLines().size()] }
+        }
+
+        // collect tile comb scores as .tsv, one row per observation, tile and pol
+        prepQA
+            .flatMap { obsid, meta, json, _flags, _plots ->
+                def comb = parseJson(json).TILE_COMB
+                (comb?.tiles ?: []).collectMany { rec ->
+                    ['xx', 'yy'].findAll { pol -> rec.containsKey(pol) }.collect { pol ->
+                        [
+                            obsid,
+                            meta.subobs?:'',
+                            rec.tile,
+                            rec.name?:'',
+                            pol.toUpperCase(),
+                            rec[pol] == null ? '' : String.format('%.3f', rec[pol] as double),
+                            rec[pol + '_frac2'] == null ? '' : String.format('%.3f', rec[pol + '_frac2'] as double),
+                            rec[pol + '_nbl'],
+                            (comb.comb_ants ?: []).contains(rec.tile) ? 1 : 0,
+                        ].join("\t")
+                    }
+                }
+            }
+            .collectFile(
+                name: "tile_comb.tsv", newLine: true, sort: true,
+                seed: ["OBS", "SUBOBS", "TILE", "NAME", "POL", "Z", "FRAC_ABOVE_2", "NBL", "COMB"].join("\t"),
+                storeDir: "${results_dir()}"
+            )
+            // display output path and number of lines
+            | view { [it, it.readLines().size()] }
+}
+
 // analyse (absolved) subobs prep uvfits for antenna flags, occupancy
 workflow flag {
     take:
@@ -4513,7 +4607,7 @@ workflow flag {
             }
             .tap { subobsMetaMetafitsPrep }
             // TODO: flagQA first, then exclude ants from prepVisQA
-            | (prepVisQA & flagQA & tileComb)
+            | (prepVisQA & flagQA)
 
         // collect flagQA results
         // TODO: collect sky_chans from flagQA
@@ -4560,88 +4654,8 @@ workflow flag {
             // display output path and number of lines
             | view { [it, it.readLines().size()] }
 
-        // collect tile comb results as .tsv, one row per observation and tile with a score
-        tileComb.out
-            .flatMap { obsid, meta, _json, tsv ->
-                tsv.readLines().drop(1).collect { line ->
-                    def cols = line.split('\t', -1) as ArrayList
-                    ([obsid, meta.subobs?:''] + cols[1..-1]).join("\t")
-                }
-            }
-            .collectFile(
-                name: "tile_comb.tsv", newLine: true, sort: true,
-                seed: ["OBS", "SUBOBS", "TILE", "NAME", "POL", "Z", "FRAC_ABOVE_2", "NBL", "COMB"].join("\t"),
-                storeDir: "${results_dir()}"
-            )
-            // display output path and number of lines
-            | view { [it, it.readLines().size()] }
-
         // collect prepVisQA results as .tsv
-        prepVisQA.out
-            // form row of tsv from json fields we care about
-            .map { obsid, meta, json, _flags, _plots ->
-                def stats = parseJson(json);
-                // todo: filter bad_ants by filter_max_cal_amp_rms
-
-                def bad_ants = stats.BAD_ANTS?:[]
-                [
-                    obsid,
-                    isNaN(meta.ew_pointing)?'':meta.ew_pointing,
-                    meta.subobs?:'',
-                    stats.STATUS?:'',
-                    stats.NANTS?:'',
-                    stats.NTIMES?:'',
-                    stats.NCHAN?:'',
-                    stats.NPOLS?:'',
-                    bad_ants.size(),
-                    displayInts(bad_ants, ' '),
-                ].join("\t")
-            }
-            .collectFile(
-                name: "prepvis_metrics.tsv", newLine: true, sort: true,
-                seed: [
-                    "OBS",
-                    "EWP",
-                    "SUBOBS",
-                    "STATUS",
-                    "NANTS",
-                    "NTIMES",
-                    "NCHAN",
-                    "NPOLS",
-                    "N_BAD_ANTS",
-                    "BAD_ANTS",
-                ].join("\t"),
-                storeDir: "${results_dir()}"
-            )
-            // display output path and number of lines
-            | view { [it, it.readLines().size()] }
-
-        [
-            ["XX_RMS", { it -> (it.XX?:[:]).RMS?:[] }],
-            ["YY_RMS", { it -> (it.YY?:[:]).RMS?:[] }],
-            ["XX_MODZ0", { it -> ((it.XX?:[:]).MODZ_SCORE?:[:])["0"]?:[] }],
-            ["XX_MODZ1", { it -> ((it.XX?:[:]).MODZ_SCORE?:[:])["1"]?:[] }],
-            ["YY_MODZ0", { it -> ((it.YY?:[:]).MODZ_SCORE?:[:])["0"]?:[] }],
-            ["YY_MODZ1", { it -> ((it.YY?:[:]).MODZ_SCORE?:[:])["1"]?:[] }],
-        ].each { metric, getMetric ->
-            prepVisQA.out
-                // form row of tsv from json fields we care about
-                .map { obsid, meta, json, _flags, _plots ->
-                    def stats = parseJson(json);
-                    ([ obsid, meta.subobs?:'' ] + getMetric(stats)).join("\t")
-                }
-                .collectFile(
-                    name: "prepvis_${metric}.tsv", newLine: true, sort: true,
-                    seed: [
-                        "OBS",
-                        "SUBOBS",
-                        metric,
-                    ].join("\t"),
-                    storeDir: "${results_dir()}"
-                )
-                // display output path and number of lines
-                | view { [it, it.readLines().size()] }
-        }
+        prepVisQAResults(prepVisQA.out)
 
         if (params.noprepqa || params.noqa) {
             channel.empty().tap { subobsMetaFlags }
@@ -4656,13 +4670,7 @@ workflow flag {
             (subobsMetaMetafitsPrep.map { obsid, meta, _mf, _prep -> [[obsid, meta.subobs?:''], meta] })
                 .join(flagQA.out.map { obsid, meta, flagJson -> [[obsid, meta.subobs?:''], parseJson(flagJson)]})
                 .join(prepVisQA.out.map { obsid, meta, prepJson, _flags, _plots -> [[obsid, meta.subobs?:''], parseJson(prepJson)]})
-                .join(
-                    (params.nocombqa
-                        ? subobsMetaMetafitsPrep.map { obsid, meta, _mf, _uvfits -> [[obsid, meta.subobs?:''], [:]] }
-                        : tileComb.out.map { obsid, meta, combJson, _tsv -> [[obsid, meta.subobs?:''], parseJson(combJson)] }
-                    )
-                )
-                .map { obsidSubobs, meta, flagStats, prepStats, combStats ->
+                .map { obsidSubobs, meta, flagStats, prepStats ->
                     def (obsid, _subobs) = obsidSubobs
                     def manualAnts = (meta.manual_ants?:[]) as Set
                     def newMeta = [:]
@@ -4685,6 +4693,7 @@ workflow flag {
                             newFlags.addAll(prepAnts) // as Set?
                         }
                     }
+                    def combStats = prepStats?.TILE_COMB
                     def combAnts = (combStats?.comb_ants ?: []) as ArrayList
                     if (combStats?.status != null) {
                         flagMeta += [comb_status: combStats.status]
@@ -7565,6 +7574,56 @@ workflow extPrep {
     if (params.tarchive) {
         qaPrep.out.zip | makeTarchives
     }
+}
+
+// run prepVisQA alone (with the tile comb check inside it) on prep uvfits that are already in place,
+// for a list of obsids, and collect the results in the results directory:
+//
+//   nextflow run main.nf -entry extPrepVisQA --obsids_suffix=-<list> [--visName ssins] [--prepqa_suffix _comb]
+//
+// reads ${params.outdir}/<obsid>/prep/birli_<obsid><suffix>.<visName>.uvfits (as extPrep does; pull
+// them from the bucket first) and the metafits (downloaded to <obsid>/raw unless it is already there).
+// writes prepvis_metrics.tsv, the per metric prepvis_*.tsv, tile_comb.tsv, and prepqa_missing_prep.txt
+// with the obsids that have no prep file.
+workflow extPrepVisQA {
+
+    def name = params.visName ?: "ssins"
+
+    channel.of(obsids_file())
+        .splitCsv()
+        .filter { line -> !line[0].startsWith('#') }
+        .map { line ->
+            def (obsid, _comment) = line
+            obsid
+        }
+        .unique()
+        .map { obsid_ ->
+            def obsid = coerceList(obsid_)[0]
+            def (_argstr_asvo, _argstr_cli, suffix) = birli_argstr_suffix()
+            def meta = [name:name, obsid: obsid, birli_suffix: suffix]
+            [ obsid, deepcopy(meta), file("${params.outdir}/${obsid}/prep/birli_${obsid}${suffix}.${name}.uvfits") ]
+        }
+        .branch { _o, _m, vis ->
+            found: vis.exists()
+            missing: true
+        }
+        .set { prepVis }
+
+    prepVis.missing
+        .map { obsid, _m, _vis -> obsid }
+        .collectFile(
+            name: "prepqa_missing_prep.txt", newLine: true, sort: true,
+            storeDir: "${results_dir()}"
+        )
+        | view { [it, it.readLines().size()] }
+
+    prepVis.found.map { obsid, _m, _vis -> obsid } | wsMetafits
+
+    prepVis.found.join(wsMetafits.out)
+        .map { obsid, meta, vis, metafits -> [obsid, meta, metafits, vis] }
+        | prepVisQA
+
+    prepVisQAResults(prepVisQA.out)
 }
 
 workflow extPSMetrics {

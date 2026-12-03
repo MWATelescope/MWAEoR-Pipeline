@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-Synthetic check of templates/tilecomb.py: a tile that adds a comb at n x 781.25 ns to its
+Synthetic check of bin/tilecomb.py: a tile that adds a comb at n x 781.25 ns to its
 cross-correlations is found, and no other tile is.
 
 run with `python3 test/test_tilecomb.py` or pytest.
@@ -13,7 +13,7 @@ import tempfile
 import numpy as np
 from astropy.io import fits
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "templates"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bin"))
 import tilecomb  # noqa: E402
 
 N_ANT, N_CHAN, CHAN_HZ, F0 = 16, 768, 40e3, 167.04e6
@@ -90,6 +90,23 @@ def test_clean_data_flags_nothing():
     out = run(comb_tile=None)
     assert out["comb_ants"] == [], out["comb_ants"]
     assert out["max_tile_z"]["yy"] < 2.0
+
+
+def test_merge_into_metrics():
+    import json
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "prep.uvfits")
+        write_uvfits(path, comb_tile=3, amp=1.5)
+        metrics = os.path.join(d, "metrics.json")
+        with open(metrics, "w") as f:
+            json.dump({"STATUS": "GOOD", "BAD_ANTS": [7]}, f)
+        script = os.path.join(os.path.dirname(__file__), "..", "bin", "tilecomb.py")
+        subprocess.run([sys.executable, script, path, "--merge-into", metrics, "--min-baselines", "8"], check=True, capture_output=True)
+        out = json.load(open(metrics))
+        assert out["BAD_ANTS"] == [7] and out["STATUS"] == "GOOD", "existing keys are kept"
+        assert out["TILE_COMB"]["comb_ants"] == [3]
 
 
 def test_all_flagged_is_not_a_failure():

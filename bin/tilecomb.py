@@ -26,11 +26,13 @@ The test, per polarisation:
 
 usage:
 
-    tilecomb.py prep.uvfits --out tilecomb.json --tsv tilecomb_tiles.tsv [--z-threshold 4]
+    tilecomb.py prep.uvfits --out tilecomb.json --tsv tilecomb_tiles.tsv
+
+in the pipeline it runs inside prepVisQA, after run_prepvisqa.py, on the prep file that task already
+has, and adds its result to that task's metrics json as TILE_COMB (--merge-into).
 """
 
 import json
-import shlex
 import sys
 from argparse import ArgumentParser
 from os.path import basename
@@ -42,7 +44,6 @@ C_LIGHT = 299792458.0
 COARSE_HZ = 1.28e6
 # Stokes codes of the linear polarisations in uvfits
 STOKES_XX, STOKES_YY = -5, -6
-# no backslashes in this file: nextflow runs it through its template engine
 TAB, NL = chr(9), chr(10)
 
 
@@ -51,6 +52,7 @@ def get_parser():
     parser.add_argument("uvfits", help="prep uvfits (all baselines, autos allowed)")
     parser.add_argument("--out", help="output json", default=None)
     parser.add_argument("--tsv", help="per tile, per pol scores, one row each", default=None)
+    parser.add_argument("--merge-into", help="add the result to this json (prepVisQA's metrics) under the key TILE_COMB", default=None)
     parser.add_argument("--nt", type=int, default=8, help="time steps to use (even, at least 4)")
     parser.add_argument("--scan", type=int, default=60, help="how many leading time steps to look through for ones with data")
     parser.add_argument("--max-baseline", type=float, default=300.0, help="metres")
@@ -290,11 +292,7 @@ def find_comb_tiles(path, nt=8, scan=60, max_baseline=300.0, orders=(2, 3, 4, 5,
 
 
 def main():
-    if len(sys.argv) > 1:
-        args = get_parser().parse_args()
-    else:
-        # run as a nextflow template, which fills in ${args}
-        args = get_parser().parse_args(shlex.split("""${args}"""))
+    args = get_parser().parse_args()
     try:
         result = find_comb_tiles(
             args.uvfits,
@@ -313,6 +311,12 @@ def main():
     if args.out:
         with open(args.out, "w") as f:
             json.dump(result, f, indent=1)
+    if args.merge_into:
+        with open(args.merge_into) as f:
+            metrics = json.load(f)
+        metrics["TILE_COMB"] = result
+        with open(args.merge_into, "w") as f:
+            json.dump(metrics, f, indent=1)
     if args.tsv:
         with open(args.tsv, "w") as f:
             f.write(TAB.join(["UVFITS", "TILE", "NAME", "POL", "Z", "FRAC_ABOVE_2", "NBL", "COMB"]) + NL)
