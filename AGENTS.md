@@ -168,7 +168,7 @@ downstream creates or removes them. `templates/tilecomb.py` finds such tiles in 
 baselines under 300 m it takes the cross power of the mean of the even time steps with the mean of
 the odd ones (thermal noise cancels), sums it at delays n x 781.25 ns (n = 2 to 6, beyond the
 baseline's horizon) against the same sum between the lines, and scores a tile by the median over its
-baselines. Normal tiles score 0.2 to 0.5 (13 observations from 12 nights, 2025-09-16 to 2025-11-28), the four tiles above scored 10 to 25.
+baselines. Normal tiles score 0.2 to 0.5 (12 observations spread over 2025-09-16 to 2025-11-28), the four tiles above scored 10 to 25.
 It reads only the first time steps that have data (about 2.4 GB of a 45 GB file) and takes seconds.
 
 - the tiles listed in `comb_ants` are added to `prepFlags`, so they are flagged in calibration and apply.
