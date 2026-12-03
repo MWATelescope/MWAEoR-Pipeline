@@ -2400,6 +2400,34 @@ process prepVisQA {
     """
 }
 
+// find tiles that add a comb at multiples of 1 / 1.28 MHz to their cross-correlations (see
+// templates/tilecomb.py). Reads only the first few time steps with data, so the 40 GB prep file is
+// symlinked rather than copied. Never fails an observation: an error is recorded in the json.
+process tileComb {
+    storeDir "${params.outdir}/${obsid}/prep_qa"
+    tag "${base}"
+    label "python"
+    memory { 8.GB * task.attempt }
+    time { params.scratchFactor * 20.minute * task.attempt }
+    errorStrategy { task.exitStatus in 137..140 ? 'retry' : 'ignore' }
+    maxRetries 2
+    stageInMode "symlink"
+
+    input:
+    tuple val(obsid), val(meta), path(metafits), path(uvfits)
+    output:
+    tuple val(obsid), val(meta), path(json), path(tsv)
+
+    when: !(params.nocombqa || params.noprepqa || params.noqa)
+
+    script:
+    base = uvfits.baseName
+    json = ''+"${base}_tilecomb.json"
+    tsv = ''+"${base}_tilecomb_tiles.tsv"
+    args = ''+"${uvfits} --out ${json} --tsv ${tsv} --z-threshold ${params.comb_z_threshold} --min-frac ${params.comb_min_frac}"
+    template "tilecomb.py"
+}
+
 // QA tasks that can be run on calibrated visibility files.
 process visQA {
     storeDir "${params.outdir}/${obsid}/vis_qa${params.cal_suffix}"
@@ -4485,7 +4513,7 @@ workflow flag {
             }
             .tap { subobsMetaMetafitsPrep }
             // TODO: flagQA first, then exclude ants from prepVisQA
-            | (prepVisQA & flagQA)
+            | (prepVisQA & flagQA & tileComb)
 
         // collect flagQA results
         // TODO: collect sky_chans from flagQA
@@ -4527,6 +4555,22 @@ workflow flag {
                     "N TIME","N BL", "FLAGGED TIMESTEPS", "FLAGGED ANTS",
                     "TOTAL OCCUPANCY", "NON PREFLAGGED"
                 ] + sky_chans).join("\t"),
+                storeDir: "${results_dir()}"
+            )
+            // display output path and number of lines
+            | view { [it, it.readLines().size()] }
+
+        // collect tile comb results as .tsv, one row per observation and tile with a score
+        tileComb.out
+            .flatMap { obsid, meta, _json, tsv ->
+                tsv.readLines().drop(1).collect { line ->
+                    def cols = line.split('\t', -1) as ArrayList
+                    ([obsid, meta.subobs?:''] + cols[1..-1]).join("\t")
+                }
+            }
+            .collectFile(
+                name: "tile_comb.tsv", newLine: true, sort: true,
+                seed: ["OBS", "SUBOBS", "TILE", "NAME", "POL", "Z", "FRAC_ABOVE_2", "NBL", "COMB"].join("\t"),
                 storeDir: "${results_dir()}"
             )
             // display output path and number of lines
@@ -4612,7 +4656,13 @@ workflow flag {
             (subobsMetaMetafitsPrep.map { obsid, meta, _mf, _prep -> [[obsid, meta.subobs?:''], meta] })
                 .join(flagQA.out.map { obsid, meta, flagJson -> [[obsid, meta.subobs?:''], parseJson(flagJson)]})
                 .join(prepVisQA.out.map { obsid, meta, prepJson, _flags, _plots -> [[obsid, meta.subobs?:''], parseJson(prepJson)]})
-                .map { obsidSubobs, meta, flagStats, prepStats ->
+                .join(
+                    (params.nocombqa
+                        ? subobsMetaMetafitsPrep.map { obsid, meta, _mf, _uvfits -> [[obsid, meta.subobs?:''], [:]] }
+                        : tileComb.out.map { obsid, meta, combJson, _tsv -> [[obsid, meta.subobs?:''], parseJson(combJson)] }
+                    )
+                )
+                .map { obsidSubobs, meta, flagStats, prepStats, combStats ->
                     def (obsid, _subobs) = obsidSubobs
                     def manualAnts = (meta.manual_ants?:[]) as Set
                     def newMeta = [:]
@@ -4633,6 +4683,16 @@ workflow flag {
                         }
                         if (!params.noPrepFlags && prepAnts.size() > 0) {
                             newFlags.addAll(prepAnts) // as Set?
+                        }
+                    }
+                    def combAnts = (combStats?.comb_ants ?: []) as ArrayList
+                    if (combStats?.status != null) {
+                        flagMeta += [comb_status: combStats.status]
+                    }
+                    if (combAnts.size() > 0) {
+                        flagMeta += [combAnts: combAnts]
+                        if (!params.noCombFlags) {
+                            newFlags.addAll(combAnts)
                         }
                     }
                     def flagAnts = []

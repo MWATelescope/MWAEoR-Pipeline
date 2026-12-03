@@ -146,7 +146,7 @@ grouped by stage (`modules/utils.nf: getFailReason`):
 | 001-006 | metadata (`wsGate`) | `filter_eorfield/eorband/ra/dec`, `filter_sweet_pointings`, `filter_ew_pointings`, `filter_sun_elevation`, `filter_min_sun_pointing_distance`, `filter_config` |
 | 016-017 | tiles / dipoles | `filter_bad_tile_frac`, `filter_min_good_tiles`, `filter_dead_dipole_frac` |
 | 032-035 | data quality, iono QA, no files | `filter_quality`, `quality-updates.csv`, `filter_ionoqa` |
-| 049-055 | flag occupancy, RFI, SSINS | `flag_occupancy_threshold`, `rfi_occupancy_threshold`, `ssins_{occupancy,streak,narrow,dab}_threshold` |
+| 049-056 | flag occupancy, RFI, SSINS, tile comb | `flag_occupancy_threshold`, `rfi_occupancy_threshold`, `ssins_{occupancy,streak,narrow,dab}_threshold`, `filter_max_comb_tiles` |
 | 063 | prepVisQA bad tiles | `filter_bad_tile_frac`, `noprepqafilter` |
 | 064-079 | calQA | `filter_max_rms_convg`, `filter_max_unused_bl_frac`, `filter_max_unconvg_chs`, `filter_max_cal_amp_rms` |
 | 096-103 | ps_metrics window/wedge | `filter_{max,min}_ps_window_unsub`, `filter_{max,min}_ps_ratio_unsub`, `filter_{max,min}_ps_{win,wedge}_ratio_sub` |
@@ -158,6 +158,28 @@ calQA's "RMS convergence" (`filter_max_rms_convg`) is the RMS over channels of h
 EoR0 low obs 1474306888 the correct full beam fitted the data 10% better at 140 MHz than the
 167 MHz interpolated beam, yet its RMS convergence was worse (5.9e-5 vs 4.8e-5;
 `nfresults/beamfit-20261019/`). Judge sky-model or beam changes by residuals or power spectra.
+
+### Tile comb QA (`tileComb`, fail code 056)
+
+On 2025-09-24, 03:22 to 04:38 AWST (obsids 1442690560 to 1442695120), tiles HexS25 to HexS28 (indices
+116 to 119) added lines at multiples of 781.25 ns (1 / 1.28 MHz) to every baseline they are on, in the
+raw data. CHIPS turns that into horizontal ridges in the 2D power spectrum, flat in k_perp, and nothing
+downstream creates or removes them. `templates/tilecomb.py` finds such tiles in the prep uvfits: for
+baselines under 300 m it takes the cross power of the mean of the even time steps with the mean of
+the odd ones (thermal noise cancels), sums it at delays n x 781.25 ns (n = 2 to 6, beyond the
+baseline's horizon) against the same sum between the lines, and scores a tile by the median over its
+baselines. Normal tiles score 0.2 to 0.5 (13 observations from 12 nights, 2025-09-16 to 2025-11-28), the four tiles above scored 10 to 25.
+It reads only the first time steps that have data (about 2.4 GB of a 45 GB file) and takes seconds.
+
+- the tiles listed in `comb_ants` are added to `prepFlags`, so they are flagged in calibration and apply.
+  `--noCombFlags` reports them without flagging, `--nocombqa` skips the check.
+- `filter_max_comb_tiles` (default null) rejects an observation with more comb tiles than that.
+- `comb_z_threshold` (3) and `comb_min_frac` (0.5, the share of the tile's baselines that must
+  score above 2) set what counts as a comb tile.
+- results: `prep_qa/<base>_tilecomb.json` per observation, `tile_comb.tsv` in the results directory.
+- the 2025-10-07 crosstalk detector (Birli `crosstalk-qa`) masks the 781 ns harmonics, so it cannot
+  see this. The two checks look for different things.
+- `python3 test/test_tilecomb.py` is a synthetic check.
 
 A gate tuned for one configuration can block a variant: 40 s calibration timeblocks hold a third of
 the data, so their RMS convergence sits above the 1e-5 `filter_max_rms_convg` of the ph3 confs

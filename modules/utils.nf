@@ -388,6 +388,13 @@ def prepqa_pass(flagMeta) {
         fail_code = fail_code == 0 ? 55 : fail_code
     }
 
+    // tiles that add a comb at multiples of 1.28 MHz^-1 (templates/tilecomb.py) are flagged before
+    // calibration; an observation with more of them than this is rejected
+    if (params.filter_max_comb_tiles != null && (flagMeta.combAnts ?: []).size() > params.filter_max_comb_tiles) {
+        reasons += "n_comb_tiles(${(flagMeta.combAnts ?: []).size()}) > ${params.filter_max_comb_tiles}"
+        fail_code = fail_code == 0 ? 56 : fail_code
+    }
+
     if (flagMeta.n_tiles != null && (flagMeta.prepFlags ?: []).size() > 0) {
         def n_tiles = flagMeta.n_tiles
         def n_bad_tiles = ((((flagMeta.flagAnts ?: []) as Set) + ((flagMeta.prepFlags ?: []) as Set)) as ArrayList).size()
@@ -720,6 +727,7 @@ def getFailReason(code) {
         53: "053 - ssins narrow",
         54: "054 - ssins dab",
         55: "055 - prep status",
+        56: "056 - tile comb",
         63: "063 - prepqa bad tiles",
         64: "064 - high calqa rms convg",
         65: "065 - high calqa unused bls",
