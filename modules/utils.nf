@@ -252,6 +252,13 @@ def parseFloatOrNaN(s) {
 //     new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss")
 // }
 
+// the TILE_COMB section of a prepVisQA metrics map as a map: empty if the mwa_qa that wrote it
+// has no tile comb check (or it is not a map), so callers can read its keys without checking
+def combStats(stats) {
+    def comb = stats instanceof Map ? stats.TILE_COMB : null
+    return comb instanceof Map ? comb : [:]
+}
+
 def isNaN(n) {
     if (n == null || n == "" || n == 'NaN' || n == 'null' || n == 'None' || n == 'nan') {
         return true
@@ -386,6 +393,13 @@ def prepqa_pass(flagMeta) {
     if (!params.noprepqafilter && (flagMeta.prep_status ?: "GOOD") != "GOOD") {
         reasons += "prep_status=${flagMeta.prep_status}"
         fail_code = fail_code == 0 ? 55 : fail_code
+    }
+
+    // tiles that add a comb at multiples of 1.28 MHz^-1 (mwa_qa tile_comb) are flagged before
+    // calibration; an observation with more of them than this is rejected
+    if (params.filter_max_comb_tiles != null && (flagMeta.combAnts ?: []).size() > params.filter_max_comb_tiles) {
+        reasons += "n_comb_tiles(${(flagMeta.combAnts ?: []).size()}) > ${params.filter_max_comb_tiles}"
+        fail_code = fail_code == 0 ? 56 : fail_code
     }
 
     if (flagMeta.n_tiles != null && (flagMeta.prepFlags ?: []).size() > 0) {
@@ -720,6 +734,7 @@ def getFailReason(code) {
         53: "053 - ssins narrow",
         54: "054 - ssins dab",
         55: "055 - prep status",
+        56: "056 - tile comb",
         63: "063 - prepqa bad tiles",
         64: "064 - high calqa rms convg",
         65: "065 - high calqa unused bls",
