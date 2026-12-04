@@ -165,18 +165,22 @@ EoR0 low obs 1474306888 the correct full beam fitted the data 10% better at 140 
 On 2025-09-24, 03:22 to 04:38 AWST (obsids 1442690560 to 1442695120), tiles HexS25 to HexS28 (indices
 116 to 119) added lines at multiples of 781.25 ns (1 / 1.28 MHz) to every baseline they are on, in the
 raw data. CHIPS turns that into horizontal ridges in the 2D power spectrum, flat in k_perp, and nothing
-downstream creates or removes them. `bin/tilecomb.py` finds such tiles in the prep uvfits: for
-baselines under 300 m it takes the cross power of the mean of the even time steps with the mean of
-the odd ones (thermal noise cancels), sums it at delays n x 781.25 ns (n = 2 to 6, beyond the
-baseline's horizon) against the same sum between the lines, and scores a tile by the median over its
-baselines. Normal tiles score 0.2 to 0.5 (12 observations spread over 2025-09-16 to 2025-11-28), the four tiles above scored 10 to 25.
+downstream creates or removes them. mwa_qa's `run_prepvisqa.py` (`mwa_qa/tile_comb.py`, d3v-null/mwa_qa
+PR #4) finds such tiles in the prep uvfits: for baselines under 300 m it takes the cross power of the
+mean of the even time steps with the mean of the odd ones (thermal noise cancels), sums it at delays
+n x 781.25 ns (n = 2 to 6, beyond the baseline's horizon) against the same sum between the lines, and
+scores a tile by the median over its baselines. Normal tiles score 0.2 to 0.5, the four tiles above
+scored 10 to 33.
 
-It runs in the `prepVisQA` task, right after `run_prepvisqa.py`, on the prep file that task already
-has: it reads only the first time steps that have data (about 2.4 GB of a 45 GB file), takes
-seconds, and adds its result to the metrics json as `TILE_COMB` (with every tile's score).
+It runs inside `run_prepvisqa.py` on the visibilities that task has already read, uses every time step
+with data, and adds its result to the metrics json as `TILE_COMB` (with every tile's score) and the
+tiles to `BAD_ANTS`. The pipeline needs a container whose mwa_qa has it. With an older one the task
+passes no comb options (it checks `run_prepvisqa.py --help`), `TILE_COMB` is absent, and everything
+that reads it treats that as no comb tiles, so nothing fails.
 
-- the tiles in `TILE_COMB.comb_ants` are added to `prepFlags`, so they are flagged in calibration and
-  apply. `--noCombFlags` lists them without flagging, `--nocombqa` skips the check.
+- the tiles in `TILE_COMB.COMB_ANTS` are in `BAD_ANTS`, so `prepFlags` flags them in calibration and
+  apply. `--noCombFlags` takes them out of the flags again (they stay in the metrics; a manually
+  flagged one stays flagged), `--nocombqa` skips the check.
 - `filter_max_comb_tiles` (default null) rejects an observation with more comb tiles than that.
 - `comb_z_threshold` (3) and `comb_min_frac` (0.5, the share of the tile's baselines that must
   score above 2) set what counts as a comb tile.
@@ -185,7 +189,6 @@ seconds, and adds its result to the metrics json as `TILE_COMB` (with every tile
   `tile_comb.tsv` in the results directory.
 - the 2025-10-07 crosstalk detector (Birli `crosstalk-qa`) masks the 781 ns harmonics, so it cannot
   see this. The two checks look for different things.
-- `python3 test/test_tilecomb.py` is a synthetic check.
 
 To run prepVisQA (with the comb check) alone on a list of obs and collect the results, with the prep
 uvfits already in `<outdir>/<obsid>/prep/` (pull them from the bucket first, as for `extPrep`):

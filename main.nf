@@ -2393,16 +2393,20 @@ process prepVisQA {
     plot_prepvisqa.py "${metrics}" --out "${plot_base}.png" --save
     plot_prepvis_groups.py "${metrics}" --spectra "${spectra}" --out "${plot_base}.png" --save
     """
-    // tiles that add a comb at multiples of 1 / 1.28 MHz to their baselines (bin/tilecomb.py). It
-    // reads the first few time steps with data from the file this task already has, and adds its
-    // result to the metrics json as TILE_COMB. It never fails the task.
-    comb = params.nocombqa ? "" : """
-    tilecomb.py ${uvfits} --merge-into "${metrics}" --z-threshold ${params.comb_z_threshold} --min-frac ${params.comb_min_frac} || echo "tilecomb failed, continuing"
-    """
+    // mwa_qa's run_prepvisqa.py finds tiles that add a comb at multiples of 1 / 1.28 MHz to their
+    // baselines, adds them to BAD_ANTS and writes every tile's score as TILE_COMB. A container
+    // whose mwa_qa predates that check does not know the options, so they are only passed to one
+    // that lists them in its help, and everything reading TILE_COMB copes with it being absent.
+    comb_args = params.nocombqa ? "--no_comb" : "--comb_z_threshold ${params.comb_z_threshold} --comb_min_frac ${params.comb_min_frac}"
     """
     #!/bin/bash -eux
-    run_prepvisqa.py ${uvfits} "${metafits}" --out "${metrics}" --save_spectra --save_flags${args}
-    ${comb}
+    comb_args=""
+    if run_prepvisqa.py --help 2>&1 | grep -q -e --comb_z_threshold; then
+        comb_args="${comb_args}"
+    else
+        echo "this mwa_qa has no tile comb check, continuing without it"
+    fi
+    run_prepvisqa.py ${uvfits} "${metafits}" --out "${metrics}" --save_spectra --save_flags${args} \$comb_args
     ${plot}
     """
 }
@@ -4490,9 +4494,9 @@ workflow prepVisQAResults {
                 // todo: filter bad_ants by filter_max_cal_amp_rms
 
                 def bad_ants = stats.BAD_ANTS?:[]
-                def comb = stats.TILE_COMB
-                def comb_ants = comb?.comb_ants ?: []
-                def comb_z = ((comb?.max_tile_z ?: [:]).values().findAll { it != null })
+                def comb = combStats(stats)
+                def comb_ants = comb.COMB_ANTS ?: []
+                def comb_z = (comb.MAX_TILE_Z ?: [:]).values().findAll { it != null }
                 [
                     obsid,
                     isNaN(meta.ew_pointing)?'':meta.ew_pointing,
@@ -4507,7 +4511,7 @@ workflow prepVisQAResults {
                     comb_ants.size(),
                     displayInts(comb_ants, ' '),
                     comb_z.size() > 0 ? String.format('%.2f', comb_z.max()) : '',
-                    comb?.status ?: '',
+                    comb.STATUS ?: '',
                 ].join("\t")
             }
             .collectFile(
@@ -4563,26 +4567,25 @@ workflow prepVisQAResults {
         // collect tile comb scores as .tsv, one row per observation, tile and pol
         prepQA
             .flatMap { obsid, meta, json, _flags, _plots ->
-                def comb = parseJson(json).TILE_COMB
-                (comb?.tiles ?: []).collectMany { rec ->
-                    ['xx', 'yy'].findAll { pol -> rec.containsKey(pol) }.collect { pol ->
+                def comb = combStats(parseJson(json))
+                (comb.TILES ?: []).collectMany { rec ->
+                    ['XX', 'YY'].findAll { pol -> rec.containsKey(pol) }.collect { pol ->
                         [
                             obsid,
                             meta.subobs?:'',
-                            rec.tile,
-                            rec.name?:'',
-                            pol.toUpperCase(),
+                            rec.ANNUMBER,
+                            pol,
                             rec[pol] == null ? '' : String.format('%.3f', rec[pol] as double),
-                            rec[pol + '_frac2'] == null ? '' : String.format('%.3f', rec[pol + '_frac2'] as double),
-                            rec[pol + '_nbl'],
-                            (comb.comb_ants ?: []).contains(rec.tile) ? 1 : 0,
+                            rec[pol + '_FRAC'] == null ? '' : String.format('%.3f', rec[pol + '_FRAC'] as double),
+                            rec[pol + '_NBL'],
+                            (comb.COMB_ANTS ?: []).contains(rec.ANNUMBER) ? 1 : 0,
                         ].join("\t")
                     }
                 }
             }
             .collectFile(
                 name: "tile_comb.tsv", newLine: true, sort: true,
-                seed: ["OBS", "SUBOBS", "TILE", "NAME", "POL", "Z", "FRAC_ABOVE_2", "NBL", "COMB"].join("\t"),
+                seed: ["OBS", "SUBOBS", "TILE", "POL", "Z", "FRAC_ABOVE_2", "NBL", "COMB"].join("\t"),
                 storeDir: "${results_dir()}"
             )
             // display output path and number of lines
@@ -4693,15 +4696,16 @@ workflow flag {
                             newFlags.addAll(prepAnts) // as Set?
                         }
                     }
-                    def combStats = prepStats?.TILE_COMB
-                    def combAnts = (combStats?.comb_ants ?: []) as ArrayList
-                    if (combStats?.status != null) {
-                        flagMeta += [comb_status: combStats.status]
+                    // mwa_qa already put these tiles in BAD_ANTS; noCombFlags takes them out again
+                    def comb = combStats(prepStats)
+                    def combAnts = (comb.COMB_ANTS ?: []) as ArrayList
+                    if (comb.STATUS != null) {
+                        flagMeta += [comb_status: comb.STATUS]
                     }
                     if (combAnts.size() > 0) {
                         flagMeta += [combAnts: combAnts]
-                        if (!params.noCombFlags) {
-                            newFlags.addAll(combAnts)
+                        if (params.noCombFlags) {
+                            newFlags.removeAll(combAnts.findAll { !(it in manualAnts) })
                         }
                     }
                     def flagAnts = []
