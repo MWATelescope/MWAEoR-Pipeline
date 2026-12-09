@@ -25,6 +25,7 @@ include {
     is_multiinterval;
     isNaN;
     mapMerge;
+    combStats;
     obsids_file;
     openWithDelay;
     parseCsv2;
