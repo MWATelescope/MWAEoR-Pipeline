@@ -1181,15 +1181,15 @@ process asvoRaw {
     export MWA_ASVO_API_KEY="${params.asvo_api_key}"
     ${params.proxy_prelude} # ensure proxy is set if needed
     # submit a job to ASVO, suppress failure if a job already exists.
-    ${params.giant_squid} submit-vis --delivery "acacia" $obsid || true
+    ${params.giant_squid} submit-download --delivery "acacia" $obsid || true
     # extract id and state from pending download vis jobs
-    ${params.giant_squid} list -j --types download_visibilities --states queued,error -- $obsid \
-        | ${params.jq} -r '.[]|[.jobId,.jobState]|@tsv' \
+    ${params.giant_squid} list -j --job-types visibility --job-states queued,error -- $obsid \
+        | ${params.jq} -r '.[]|[.job_id,.job_state]|@tsv' \
         | tee pending.tsv
     # extract id url size hash from any ready download vis jobs for this obsid
-    ${params.giant_squid} list -j --types download_visibilities --states ready -- $obsid \
+    ${params.giant_squid} list -j --job-types visibility --job-states completed -- $obsid \
         | tee /dev/stderr \
-        | ${params.jq} -r '.[]|[.jobId,.files[0].fileUrl//"",.files[0].fileSize//"",.files[0].fileHash//""]|@tsv' \
+        | ${params.jq} -r '.[]|[.job_id,.product.files[0].url//"",.product.files[0].size//"",.product.files[0].sha1//""]|@tsv' \
         | tee ready.tsv
     # download the most recent ready job
     if read -r jobid url size hash < ready.tsv; then
@@ -1270,6 +1270,14 @@ process asvoPrep {
     prefix = "birli_"
     def (argstr, _argstr_cli, suffix) = birli_argstr_suffix();
     uvfits = ''+"${prefix}${obsid}*${suffix}.uvfits"
+    // giant-squid 3 takes flags rather than `-p k=v,...`
+    def asvo_kv = argstr.split(',').collect { kv -> kv.split('=', 2) }
+    def asvo_flags = asvo_kv.collect { kv -> '--' + kv[0].replace('phase_centre', 'custom_centre').replace('_', '-') + '=' + kv[1] }.join(' ')
+    // only accept a ready job whose parameters match this request, whoever submitted it
+    def asvo_want = asvo_kv.findAll { kv -> kv[0] in ['avg_time_res', 'avg_freq_res', 'flag_edge_width'] }.collect { kv -> ".job_params.${kv[0]}==${kv[1]}" }
+    asvo_want << ".job_params.output==\"${asvo_kv.find { kv -> kv[0] == 'output' }?.getAt(1) ?: 'uvfits'}\""
+    asvo_want << ".job_params.no_rfi==${asvo_kv.any { kv -> kv[0] == 'no_rfi' && kv[1] == 'true' } ? 'true' : 'false'}"
+    def asvo_select = asvo_want.join(' and ')
     """
     #!/bin/bash -eux
     export MWA_ASVO_API_KEY="${params.asvo_api_key}"
@@ -1289,8 +1297,16 @@ process asvoPrep {
     fi
     """ : "" ) + """
 
+    # require giant-squid 3.x: refuse to submit or download with any other version
+    gs_version=\$(${params.giant_squid} --version 2>&1 | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1)
+    echo "giant-squid version: \${gs_version:-unknown}"
+    if [[ "\${gs_version%%.*}" != "3" ]]; then
+        echo "giant-squid 3.x required, found '\${gs_version:-unknown}' (${params.giant_squid})"
+        exit 1
+    fi
+
     # submit a job to ASVO, suppress failure if a job already exists.
-    ${params.giant_squid} submit-conv -v -p ${argstr} ${obsid} || true
+    ${params.giant_squid} submit-preprocess -v ${asvo_flags} ${obsid} || true
 
     # sleep 1s to prevent DoS
     sleep 1
@@ -1302,9 +1318,9 @@ process asvoPrep {
     # sleep 1
 
     # extract id url size hash from any ready download vis jobs for this obsid
-    ${params.giant_squid} list -j --types conversion --states ready -- ${obsid} \
+    ${params.giant_squid} list -j --job-types conversion --job-states completed -- ${obsid} \
         | tee /dev/stderr \
-        | ${params.jq} -r '.[]|[.jobId,.files[0].fileUrl//"",.files[0].fileSize//"",.files[0].fileHash//""]|@tsv' \
+        | ${params.jq} -r '.[]|select(${asvo_select})|[.job_id,.product.files[0].url//"",.product.files[0].size//"",.product.files[0].sha1//""]|@tsv' \
         | sort -r \
         | tee ready.tsv
 
