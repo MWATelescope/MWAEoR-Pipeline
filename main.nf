@@ -5114,7 +5114,15 @@ workflow cal {
             // display output path and number of lines
             | view { [it, it.readLines().size()] }
 
-        // calibration QA and plot solutions
+        // calibration QA runs on the solutions as calibrated, before the autocorrelation
+        // fit. The fit replaces the fine frequency structure that the FFT power check looks
+        // for, so after it the check no longer sees tiles with a comb in their gains (118 and
+        // 119 on 1442690800 were bad before the fit and clean after).
+        preFitCal = eachCal.mix(
+            phaseFit.out.map { obsid, meta, soln -> [obsid, meta, soln] }
+        )
+
+        // plot solutions that will be used
         obsMetafits.cross(allCal)
             // cross with solutions from eachCal and eachPolyCal
             // TODO: eliminate the need for metafits in plotSols and calQA
@@ -5123,7 +5131,16 @@ workflow cal {
                 def (_o, meta, soln) = allCal_
                 [obsid, meta, metafits, soln]
             }
-            | (plotSols & calQA)
+            | plotSols
+
+        // calibration QA and plot its results
+        obsMetafits.cross(preFitCal)
+            .map { obsMetafits_, preFitCal_ ->
+                def (obsid, metafits) = obsMetafits_
+                def (_o, meta, soln) = preFitCal_
+                [obsid, meta, metafits, soln]
+            }
+            | calQA
 
         // plot each calQA result
         calQA.out | plotCalQA
@@ -5208,7 +5225,7 @@ workflow cal {
         }
 
         if (params.noqa) {
-            obsMetaStats = allCal.map { obsid, meta, _soln ->
+            obsMetaStats = preFitCal.map { obsid, meta, _soln ->
                     [obsid, meta]
                 }
         } else {
@@ -5315,13 +5332,25 @@ workflow cal {
         fail_codes = fail_codes.filter { _o, fail_code, _reason -> fail_code != getFailReason(0x00) }
         // channel of calibration solutions that pass qa. tuple(obsid, name, cal)
         // - take tuple(obsid, meta, soln) from allCal
-        // - match with obsMetaPass on (obsid, cal_name)
+        // - match with obsMetaPass on (obsid, cal_name), where the qa was run on the solution
+        //   before the autocorrelation fit, so a fitted solution matches on the name it had
+        //   before the fit
+        // - keep the meta of the solution, with the results of the qa added
+        qaMetaKeys = [
+            'unused_bls', 'unconvg_chs', 'rms_convg', 'skewness', 'rx_var', 'dfft_pow',
+            'calqa_bad_ants', 'calqa_status', 'calqa_fail_reason',
+            'fail_code', 'reason', 'calFlags',
+        ]
         obsMetaCalPass = allCal
-            .cross(obsMetaPass) {def (obsid, meta) = it; [obsid, meta.name]}
+            .cross(obsMetaPass) { def (obsid, meta) = it
+                def suffix = "_${params.autofit_name}".toString()
+                def fitted = meta.autofit && meta.name.endsWith(suffix)
+                [obsid, fitted ? meta.name.substring(0, meta.name.length() - suffix.length()) : meta.name]
+            }
             .map{ allCal_, obsMetaPass_ ->
-                def (obsid, _m, soln) = allCal_
-                def (_o, meta) = obsMetaPass_
-                [obsid, meta, soln]
+                def (obsid, meta, soln) = allCal_
+                def (_o, qaMeta) = obsMetaPass_
+                [obsid, mapMerge(meta, qaMeta.subMap(qaMetaKeys)), soln]
             }
         // channel of files to archive, and their buckets
         archive =
