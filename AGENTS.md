@@ -65,6 +65,7 @@ nextflow run main.nf -profile <profile> -c <field>.conf --obsids_suffix=-<name> 
 | (default) | obsid list | web-service metadata, ASVO preprocessed download, flag/SSINS QA, then `qaPrep` (cal, vis, img, chips) |
 | `asvoRawFlow` | obsid list | downloads raw gpubox files and runs Birli locally (`birli_args`); used for Phase III nights |
 | `extRaw` | raw files already in `nfdata/<obsid>/raw/` | |
+| `extPrepVisQA` | prep uvfits already in `nfdata/<obsid>/prep/` | prepVisQA and the tile comb check only, results collected as tsvs (see tile comb QA below) |
 | `extPrep` | prep uvfits already in `nfdata/<obsid>/prep/` | reads `birli_<obsid><prep_suffix>.<visName>.uvfits` with `visName` defaulting to `ssins`; use after pulling prep from Acacia; flagQA then measures occupancy on the SSINS-flagged file. No SSINS step runs, so any other `visName` (e.g. `noflag`) takes an unflagged file as it is; link the metafits as `raw/<obsid>.metafits` to skip the download |
 | `extChips` | existing calibrated/peeled uvfits | `visName` names the vis |
 | `extPSMetrics` | `external.csv` of obsid,vis | |
@@ -146,7 +147,7 @@ grouped by stage (`modules/utils.nf: getFailReason`):
 | 001-006 | metadata (`wsGate`) | `filter_eorfield/eorband/ra/dec`, `filter_sweet_pointings`, `filter_ew_pointings`, `filter_sun_elevation`, `filter_min_sun_pointing_distance`, `filter_config` |
 | 016-017 | tiles / dipoles | `filter_bad_tile_frac`, `filter_min_good_tiles`, `filter_dead_dipole_frac` |
 | 032-035 | data quality, iono QA, no files | `filter_quality`, `quality-updates.csv`, `filter_ionoqa` |
-| 049-055 | flag occupancy, RFI, SSINS | `flag_occupancy_threshold`, `rfi_occupancy_threshold`, `ssins_{occupancy,streak,narrow,dab}_threshold` |
+| 049-056 | flag occupancy, RFI, SSINS, tile comb | `flag_occupancy_threshold`, `rfi_occupancy_threshold`, `ssins_{occupancy,streak,narrow,dab}_threshold`, `filter_max_comb_tiles` |
 | 063 | prepVisQA bad tiles | `filter_bad_tile_frac`, `noprepqafilter` |
 | 064-079 | calQA | `filter_max_rms_convg`, `filter_max_unused_bl_frac`, `filter_max_unconvg_chs`, `filter_max_cal_amp_rms` |
 | 096-103 | ps_metrics window/wedge | `filter_{max,min}_ps_window_unsub`, `filter_{max,min}_ps_ratio_unsub`, `filter_{max,min}_ps_{win,wedge}_ratio_sub` |
@@ -158,6 +159,49 @@ calQA's "RMS convergence" (`filter_max_rms_convg`) is the RMS over channels of h
 EoR0 low obs 1474306888 the correct full beam fitted the data 10% better at 140 MHz than the
 167 MHz interpolated beam, yet its RMS convergence was worse (5.9e-5 vs 4.8e-5;
 `nfresults/beamfit-20261019/`). Judge sky-model or beam changes by residuals or power spectra.
+
+### Tile comb QA (inside `prepVisQA`, fail code 056)
+
+On 2025-09-24, 03:22 to 04:38 AWST (obsids 1442690560 to 1442695120), tiles HexS25 to HexS28 (indices
+116 to 119) added lines at multiples of 781.25 ns (1 / 1.28 MHz) to every baseline they are on, in the
+raw data. CHIPS turns that into horizontal ridges in the 2D power spectrum, flat in k_perp, and nothing
+downstream creates or removes them. mwa_qa's `run_prepvisqa.py` (`mwa_qa/tile_comb.py`, d3v-null/mwa_qa
+PR #4) finds such tiles in the prep uvfits: for baselines under 300 m it takes the cross power of the
+mean of the even time steps with the mean of the odd ones (thermal noise cancels), sums it at delays
+n x 781.25 ns (n = 2 to 6, beyond the baseline's horizon) against the same sum between the lines, and
+scores a tile by the median over its baselines. Normal tiles score 0.2 to 0.5, the four tiles above
+scored 10 to 33.
+
+It runs inside `run_prepvisqa.py` on the visibilities that task has already read, uses every time step
+with data, and adds its result to the metrics json as `TILE_COMB` (with every tile's score) and the
+tiles to `BAD_ANTS`. The pipeline needs a container whose mwa_qa has it. With an older one the task
+passes no comb options (it checks `run_prepvisqa.py --help`), `TILE_COMB` is absent, and everything
+that reads it treats that as no comb tiles, so nothing fails.
+
+- the tiles in `TILE_COMB.COMB_ANTS` are in `BAD_ANTS`, so `prepFlags` flags them in calibration and
+  apply. `--noCombFlags` takes them out of the flags again (they stay in the metrics; a manually
+  flagged one stays flagged), `--nocombqa` skips the check.
+- `filter_max_comb_tiles` (default null) rejects an observation with more comb tiles than that.
+- `comb_z_threshold` (3) and `comb_min_frac` (0.5, the share of the tile's baselines that must
+  score above 2) set what counts as a comb tile.
+- results: `TILE_COMB` in `prep_qa<prepqa_suffix>/<base>_prepvis_metrics.json`; columns `N_COMB_ANTS`,
+  `COMB_ANTS`, `COMB_MAX_Z`, `COMB_STATUS` in `prepvis_metrics.tsv`; one row per obs, tile and pol in
+  `tile_comb.tsv` in the results directory.
+- the 2025-10-07 crosstalk detector (Birli `crosstalk-qa`) masks the 781 ns harmonics, so it cannot
+  see this. The two checks look for different things.
+
+To run prepVisQA (with the comb check) alone on a list of obs and collect the results, with the prep
+uvfits already in `<outdir>/<obsid>/prep/` (pull them from the bucket first, as for `extPrep`):
+
+```bash
+nextflow run main.nf -profile <profile> -c eor1high-ph3.conf -entry extPrepVisQA \
+    --obsids_suffix=-<list> --visName=ssins --prepqa_suffix=_comb
+```
+
+It downloads the metafits unless `<obsid>/raw/<obsid>.metafits` exists, and writes `prepvis_metrics.tsv`,
+the `prepvis_*.tsv` per metric, `tile_comb.tsv` and `prepqa_missing_prep.txt` (obsids with no prep file)
+to the results directory. `prepVisQA` is a `storeDir` task: obs that already have results are skipped,
+so give `--prepqa_suffix` a new value to run it again on them.
 
 A gate tuned for one configuration can block a variant: 40 s calibration timeblocks hold a third of
 the data, so their RMS convergence sits above the 1e-5 `filter_max_rms_convg` of the ph3 confs

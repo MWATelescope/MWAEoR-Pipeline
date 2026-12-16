@@ -322,7 +322,7 @@ results directory.
 
 `filter_*` params control the metadata gate (field, band, phase centre, pointings, sun elevation,
 array configuration, bad tile and dead dipole fractions, data quality, ionospheric QA), the flag
-gate (`flag_occupancy_threshold`, `rfi_occupancy_threshold`, `ssins_*_threshold`), the calibration
+gate (`flag_occupancy_threshold`, `rfi_occupancy_threshold`, `ssins_*_threshold`, `filter_max_comb_tiles`), the calibration
 gate (`filter_max_rms_convg`, `filter_max_unused_bl_frac`, `filter_max_unconvg_chs`), the
 visibility gate (`filter_{max,min}_ps_*`) and the image gate (`filter_*_vrms_box_*`,
 `filter_*_pks_int_*`). `null` disables a filter. The reason an observation stopped is recorded as a
